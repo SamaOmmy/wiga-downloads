@@ -1,0 +1,75 @@
+name: Publish Wiga update
+
+on:
+  push:
+    branches: ['apk-candidate/v1.0.*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: wiga-public-feed
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Verify and publish the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_SHA256: 31a40b96b4a2447f22fe7ab432589abc206275a7282767aba27f45240f76e479
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=delivery/wiga.apk
+          version=${GITHUB_REF_NAME#apk-candidate/v1.0.}
+          [[ "$version" =~ ^[1-9][0-9]{0,8}$ ]]
+          tag="v1.0.$version"
+
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          "$tools/apksigner" verify --print-certs "$apk" > signing.txt
+          mapfile -t certificates < <(sed -nE 's/^.*[Ss]igner.*certificate SHA-256 digest: ([0-9a-f]{64})$/\1/p' signing.txt | sort -u)
+          [[ ${#certificates[@]} -eq 1 && "${certificates[0]}" == "$SIGNING_SHA256" ]]
+          "$tools/aapt2" dump badging "$apk" > badging.txt
+          grep -q "^package: name='com.example.wiga' versionCode='$version' versionName='1.0.$version'" badging.txt
+
+          feed=$(gh api "repos/$GITHUB_REPOSITORY/contents/wiga-update.json")
+          sha=$(jq -r .sha <<< "$feed")
+          current=$(jq -r .content <<< "$feed" | base64 --decode | jq -er .versionCode)
+          if (( version <= current )); then
+            echo "Update feed already has version $current."
+            exit 0
+          fi
+
+          size=$(wc -c < "$apk")
+          hash=$(sha256sum "$apk" | cut -d' ' -f1)
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" "$apk" --repo "$GITHUB_REPOSITORY" --target main --draft \
+              --title "Wiga 1.0.$version" --notes "Android update from Wiga’s main branch."
+          elif [[ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" == true ]]; then
+            if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -Fxq wiga.apk; then
+              gh release upload "$tag" "$apk" --repo "$GITHUB_REPOSITORY"
+            fi
+          fi
+
+          remote_digest=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq \
+            ".[] | select(.tag_name == \"$tag\") | .assets[] | select(.name == \"wiga.apk\" and .size == $size) | .digest")
+          [[ "$remote_digest" == "sha256:$hash" ]]
+
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          jq -cn --argjson versionCode "$version" --arg versionName "1.0.$version" \
+            --argjson sizeBytes "$size" --arg sha256 "$hash" \
+            --arg apkUrl "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/wiga.apk" \
+            '{$versionCode, $versionName, $sizeBytes, $sha256, $apkUrl}' > feed.json
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/wiga-update.json" \
+            -f message="Point Wiga updates to 1.0.$version" -f sha="$sha" \
+            -f content="$(base64 -w0 feed.json)" --jq .commit.sha
+
+      - name: Remove the delivered candidate branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
